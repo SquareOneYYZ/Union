@@ -2232,6 +2232,15 @@ public static final ConfigKey<Integer> EVENT_TOLL_ROUTE_MINIMAL_DURATION = new I
             300);
 
     /**
+     * Seconds an exit event waits before it is priced, so that positions a device sends late are in its
+     * trail and every lower event id has committed. 0 prices exits as soon as they are seen.
+     */
+    public static final ConfigKey<Integer> TOLL_PRICING_SETTLE = new IntegerConfigKey(
+            "toll.pricing.settle",
+            List.of(KeyType.CONFIG),
+            600);
+
+    /**
      * Toll facilities a vehicle pays by transponder, as facility ids from toll-pricing/facilities.json
      * separated by commas, or * for all (TollTransponders). Set on a device or on any group above it; the
      * nearest wins, and "none" on the device opts it out of a group's setting. Unset: billed by plate.

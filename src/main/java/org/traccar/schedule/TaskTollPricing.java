@@ -25,14 +25,17 @@ import org.traccar.tollpricing.TollTransponders;
 import org.traccar.tollpricing.TraversalBuilder;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Prices toll traversals after the fact (docs/toll-pricing/23): every few minutes, takes the toll
@@ -52,6 +55,14 @@ import java.util.concurrent.TimeUnit;
  * <p>Payment method: each device is billed by plate unless its {@code tollTransponders} setting (on
  * the device or a group above it) names the facility ({@link TollTransponders}); it is read once per
  * device per run, so a change applies from the next run, to exits not yet priced.
+ *
+ * <p>Settling ({@code toll.pricing.settle}): an exit is priced only once every event id up to it was
+ * already visible a settle period ago. Ids from concurrent device threads can become visible out of
+ * order, and some devices send their fixes late; pricing an exit on first sight could skip a lower id
+ * for good (the watermark only moves up) or read a trail that is still missing fixes.
+ *
+ * <p>A 407-style fragment (the map's toll tags split one drive) is joined to the row before it
+ * ({@link TraversalBuilder#mergeFragment}); the earlier row is marked {@code MERGED} and points at it.
  */
 public class TaskTollPricing extends SingleScheduleTask {
 
@@ -69,15 +80,24 @@ public class TaskTollPricing extends SingleScheduleTask {
      */
     static final long FRAGMENT_GAP_MS = TimeUnit.MINUTES.toMillis(15);
 
-    /** Upper bound on positions read for one traversal's trail. */
+    /** Upper bound on positions read for one traversal's trail; a trail that hits it is not priced. */
     static final int MAX_TRAIL = 5000;
 
     private record Pairing(Event enter, Event previousExit) {
     }
 
+    /** A row to insert and, when it continues an earlier fragment's drive, that fragment's row. */
+    private record Priced(TollTraversal row, TollTraversal mergedFrom) {
+    }
+
     private final Storage storage;
     private final boolean enabled;
     private final int periodSeconds;
+    private final long settleMs;
+    /** (time seen, newest event id then), oldest first; only while settling. */
+    private final Deque<long[]> seen = new ArrayDeque<>();
+    private long settled;
+    private LongSupplier clock = System::currentTimeMillis;
     private FacilityRegistry registry;
     private TraversalBuilder builder;
     private long watermark;
@@ -87,6 +107,12 @@ public class TaskTollPricing extends SingleScheduleTask {
         this.storage = storage;
         this.enabled = config.getBoolean(Keys.TOLL_PRICING_ENABLE);
         this.periodSeconds = config.getInteger(Keys.TOLL_PRICING_PERIOD);
+        this.settleMs = TimeUnit.SECONDS.toMillis(Math.max(0, config.getInteger(Keys.TOLL_PRICING_SETTLE)));
+    }
+
+    /** For tests: the clock settling measures against. */
+    void setClock(LongSupplier clock) {
+        this.clock = clock;
     }
 
     @Override
@@ -126,11 +152,17 @@ public class TaskTollPricing extends SingleScheduleTask {
             if (!advanceWatermark()) {
                 return;
             }
+            long cap = settledEventId();
+            if (cap <= watermark) {
+                return;
+            }
+            Condition range = new Condition.Compare("id", ">", "id", watermark);
+            if (cap != Long.MAX_VALUE) {
+                range = new Condition.And(range, new Condition.Compare("id", "<=", "cap", cap));
+            }
             List<Event> exits = storage.getObjects(Event.class, new Request(
                     new Columns.All(),
-                    new Condition.And(
-                            new Condition.Compare("id", ">", "id", watermark),
-                            new Condition.Equals("type", Event.TYPE_DEVICE_TOLLROUTE_EXIT)),
+                    new Condition.And(range, new Condition.Equals("type", Event.TYPE_DEVICE_TOLLROUTE_EXIT)),
                     new Order("id", false, BATCH)));
             int priced = 0;
             Map<Long, TollTransponders> transponders = new HashMap<>();
@@ -141,8 +173,21 @@ public class TaskTollPricing extends SingleScheduleTask {
                     t = transponders(exit.getDeviceId(), groups);
                     transponders.put(exit.getDeviceId(), t);
                 }
-                TollTraversal row = priceOne(exit, t);
+                Priced result;
+                try {
+                    result = priceOne(exit, t);
+                } catch (RuntimeException e) {
+                    LOGGER.warn("Toll pricing: exit {} of device {} failed; stored as ERROR",
+                            exit.getId(), exit.getDeviceId(), e);
+                    result = new Priced(TraversalBuilder.error(exit.getDeviceId(), exit.getId(), new Date(), e), null);
+                }
+                TollTraversal row = result.row();
                 insert(row);
+                if (result.mergedFrom() != null) {
+                    // Not atomic with the insert: if this fails the totals still add up (the increment is
+                    // stored); only the earlier row's link is missing.
+                    markMerged(result.mergedFrom(), row.getId());
+                }
                 watermark = Math.max(watermark, exit.getId());
                 if (row.getAmount() != null) {
                     priced++;
@@ -154,6 +199,26 @@ public class TaskTollPricing extends SingleScheduleTask {
         } catch (StorageException | RuntimeException e) {
             LOGGER.warn("Toll pricing run failed; retrying next period", e);
         }
+    }
+
+    /**
+     * The highest event id that every exit up to may be priced at: the newest id seen at least a settle
+     * period ago. Unbounded when settling is off. After a restart nothing is priced for one period.
+     */
+    private long settledEventId() throws StorageException {
+        if (settleMs == 0) {
+            return Long.MAX_VALUE;
+        }
+        long now = clock.getAsLong();
+        Event newest = storage.getObject(Event.class, new Request(
+                new Columns.Include("id"), new Order("id", true, 1)));
+        if (newest != null) {
+            seen.addLast(new long[] {now, newest.getId()});
+        }
+        while (!seen.isEmpty() && seen.peekFirst()[0] <= now - settleMs) {
+            settled = Math.max(settled, seen.pollFirst()[1]);
+        }
+        return settled;
     }
 
     /** @return false when the watermark was only just initialised (nothing to do this run) */
@@ -220,6 +285,10 @@ public class TaskTollPricing extends SingleScheduleTask {
                 throw storageException;
             }
             throw e;
+        } catch (ClassCastException e) {
+            // Not text (a JSON true or array saved through the API): unreadable, so billed by plate.
+            LOGGER.warn("Toll pricing: device {} tollTransponders is not text; billed by plate", deviceId);
+            return TollTransponders.NONE;
         }
         TollTransponders t = TollTransponders.parse(value);
         if (!t.unknown(registry.getIds()).isEmpty()) {
@@ -229,7 +298,7 @@ public class TaskTollPricing extends SingleScheduleTask {
         return t;
     }
 
-    private TollTraversal priceOne(Event exit, TollTransponders transponders) throws StorageException {
+    private Priced priceOne(Event exit, TollTransponders transponders) throws StorageException {
         Pairing pairing = findEnter(exit);
         Event enter = pairing.enter();
         TraversalBuilder.Edge enterEdge = enter != null ? edge(enter.getPositionId()) : null;
@@ -245,9 +314,39 @@ public class TaskTollPricing extends SingleScheduleTask {
         }
         Date from = trailStart;
         Date to = exitEdge != null ? exitEdge.fixTime() : null;
-        return builder.build(exit.getDeviceId(), exit.getId(), enter != null ? enter.getId() : 0,
-                enterEdge, exitEdge, exit.getDouble("tollDistance"), new Date(),
+        Date now = new Date();
+        TollTraversal row = builder.build(exit.getDeviceId(), exit.getId(), enter != null ? enter.getId() : 0,
+                enterEdge, exitEdge, exit.getDouble("tollDistance"), now,
                 () -> trail(exit.getDeviceId(), from, to), from, transponders);
+        if (enter != null && previous != null && row.getAmount() != null && enter.getEventTime() != null
+                && previous.getEventTime() != null
+                && enter.getEventTime().getTime() - previous.getEventTime().getTime() <= FRAGMENT_GAP_MS) {
+            TollTraversal before = storage.getObject(TollTraversal.class, new Request(
+                    new Columns.All(), new Condition.Equals("exitEventId", previous.getId())));
+            try {
+                TollTraversal merged = before != null ? builder.mergeFragment(before, row, now, transponders) : null;
+                if (merged != null) {
+                    return new Priced(merged, before);
+                }
+            } catch (RuntimeException e) {
+                // A failed merge must not cost the trip: keep it priced on its own.
+                LOGGER.warn("Toll pricing: merging exit {} into its previous fragment failed", exit.getId(), e);
+            }
+        }
+        return new Priced(row, null);
+    }
+
+    /**
+     * Points an earlier fragment at the row its drive continued in; its amount is part of the total. Its
+     * reason becomes MERGED only if it had none, so an estimate's own reason is kept.
+     */
+    private void markMerged(TollTraversal before, long intoId) throws StorageException {
+        TollTraversal update = new TollTraversal();
+        update.setId(before.getId());
+        update.setReason(before.getReason() != null ? before.getReason() : TraversalBuilder.REASON_MERGED);
+        update.setMergedIntoId(intoId);
+        storage.updateObject(update, new Request(
+                new Columns.Include("reason", "mergedIntoId"), new Condition.Equals("id", before.getId())));
     }
 
     /** The device's positions between two fix times, ordered, bounded; null when it cannot be read. */
@@ -262,6 +361,12 @@ public class TaskTollPricing extends SingleScheduleTask {
                             new Condition.Equals("deviceId", deviceId),
                             new Condition.Between("fixTime", "from", from, "to", to)),
                     new Order("fixTime", false, MAX_TRAIL)));
+            if (positions.size() >= MAX_TRAIL) {
+                // Read oldest first, so the exit end is missing: unknown beats an amount short of gantries.
+                LOGGER.warn("Toll pricing: trail of device {} from {} to {} exceeds {} positions; not priced",
+                        deviceId, from, to, MAX_TRAIL);
+                return null;
+            }
             List<PassageDetector.TrailPoint> trail = new ArrayList<>(positions.size());
             for (Position p : positions) {
                 trail.add(new PassageDetector.TrailPoint(p.getLatitude(), p.getLongitude(), p.getFixTime()));
