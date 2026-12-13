@@ -18,7 +18,9 @@ import java.util.Map;
  *       a trip at band boundaries);</li>
  *   <li>day type is weekend-or-holiday on Saturday, Sunday and the operator's holidays, else weekday;</li>
  *   <li>each zone's km is charged at that zone's rate for the direction of travel;</li>
- *   <li>plus the per-trip toll charge and, for a plate-billed vehicle, the per-trip camera charge.</li>
+ *   <li>plus the per-trip fees of the vehicle's payment method, from the card's fee table: a plate-billed
+ *       vehicle pays the trip toll charge and the camera charge, a transponder vehicle the trip toll charge
+ *       only (its camera charge is {@code N/A}). The per-km rates are the same for both.</li>
  * </ul>
  *
  * <p>Arithmetic is exact decimal, rounded once to the cent (half-up) on the distance component and
@@ -39,6 +41,13 @@ public final class DistanceZonedEstimator {
      */
     public static TollEstimate price(DistanceZonedCard card, LocalDateTime entryLocal, String direction,
                                      Map<String, Double> zoneKm, boolean holiday) throws IOException {
+        return price(card, entryLocal, direction, zoneKm, holiday, false);
+    }
+
+    /** @param transponder whether the vehicle pays by the operator's transponder rather than by plate */
+    public static TollEstimate price(DistanceZonedCard card, LocalDateTime entryLocal, String direction,
+                                     Map<String, Double> zoneKm, boolean holiday, boolean transponder)
+            throws IOException {
         DayOfWeek dow = entryLocal.getDayOfWeek();
         String dayType = holiday || dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY
                 ? DistanceZonedCard.DAY_WEEKEND_OR_HOLIDAY : DistanceZonedCard.DAY_WEEKDAY;
@@ -67,12 +76,16 @@ public final class DistanceZonedEstimator {
             lines.add(new TollEstimate.Line(e.getKey(), km, rate, amount.setScale(2, RoundingMode.HALF_UP)));
         }
 
-        BigDecimal tripCharge = card.perTripFee("Trip Toll Charge");
-        BigDecimal cameraCharge = card.perTripFee("Camera Charge");
-        lines.add(new TollEstimate.Line("trip_toll_charge", BigDecimal.ONE, tripCharge, tripCharge));
-        lines.add(new TollEstimate.Line("camera_charge", BigDecimal.ONE, cameraCharge, cameraCharge));
-
-        BigDecimal total = distance.add(tripCharge).add(cameraCharge).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal total = distance;
+        for (String[] fee : new String[][] {{"Trip Toll Charge", "trip_toll_charge"},
+                                            {"Camera Charge", "camera_charge"}}) {
+            BigDecimal charge = card.perTripFee(fee[0], transponder);
+            if (charge != null) {   // null: N/A for this payment method
+                lines.add(new TollEstimate.Line(fee[1], BigDecimal.ONE, charge, charge));
+                total = total.add(charge);
+            }
+        }
+        total = total.setScale(2, RoundingMode.HALF_UP);
         return TollEstimate.priced(total, card.getCurrency(), dayType, band, card.getValidFrom(), lines);
     }
 }

@@ -103,6 +103,12 @@ public final class DistanceZonedPricer {
 
     public Result price(double entryLat, double entryLon, Instant entryTime,
                         double exitLat, double exitLon) throws IOException {
+        return price(entryLat, entryLon, entryTime, exitLat, exitLon, false);
+    }
+
+    /** @param transponder whether the vehicle pays this facility by transponder (no camera charge) */
+    public Result price(double entryLat, double entryLon, Instant entryTime,
+                        double exitLat, double exitLon, boolean transponder) throws IOException {
         Map<String, Object> inputs = new LinkedHashMap<>();
         LocalDateTime entryLocal = LocalDateTime.ofInstant(entryTime, zone);
         boolean holiday = holidays.isHoliday(entryLocal.toLocalDate());
@@ -174,7 +180,7 @@ public final class DistanceZonedPricer {
         }
 
         TollEstimate estimate = DistanceZonedEstimator.price(
-                card, entryLocal, trip.direction(), trip.zoneKm(), holiday);
+                card, entryLocal, trip.direction(), trip.zoneKm(), holiday, transponder);
         return new Result(estimate, inputs);
     }
 

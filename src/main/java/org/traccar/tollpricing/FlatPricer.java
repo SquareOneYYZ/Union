@@ -26,13 +26,23 @@ public final class FlatPricer {
     public static final String REASON_MIXED_CURRENCY = "MIXED_CURRENCY";
     public static final String DAY_TYPE_ALL = "all_days";
 
-    public record Result(TollEstimate estimate, String facilityId, Map<String, Object> inputs) {
+    /** @param paymentMethod a {@code TollTransponders.PAYMENT_*} value for the facilities charged */
+    public record Result(TollEstimate estimate, String facilityId, Map<String, Object> inputs, String paymentMethod) {
     }
 
     private FlatPricer() {
     }
 
     public static Result price(List<PassageDetector.TrailPoint> trail, List<GantrySet> sets, Date start) {
+        return price(trail, sets, start, TollTransponders.NONE);
+    }
+
+    /**
+     * @param transponders the facilities the vehicle pays by transponder: each passage is charged from its
+     *                     facility's transponder rate when covered, else its plate rate
+     */
+    public static Result price(List<PassageDetector.TrailPoint> trail, List<GantrySet> sets, Date start,
+                               TollTransponders transponders) {
         Map<String, Object> inputs = new LinkedHashMap<>();
         inputs.put("model", "flat");
         inputs.put("thresholdM", PassageDetector.THRESHOLD_M);
@@ -59,16 +69,19 @@ public final class FlatPricer {
         // tested. (Naming the first one tested put Chicago Skyway / Indiana Toll Road trips under the
         // Illinois Tollway and Colorado express-lane trips under E-470 in the 2026-11-10 dry-run.)
         inputs.put("testedFacilities", new ArrayList<>(byFacility.keySet()));
+        String defaultPayment = transponders.paymentMethod(List.of());
         String fallbackFacility = sets.get(0).getFacilityId();
         if (trail == null || trail.size() < 2) {
             inputs.put("trailPoints", trail == null ? 0 : trail.size());
-            return new Result(TollEstimate.unknown(REASON_NO_TRAIL, null, DAY_TYPE_ALL, null, null), null, inputs);
+            return new Result(TollEstimate.unknown(REASON_NO_TRAIL, null, DAY_TYPE_ALL, null, null), null, inputs,
+                    defaultPayment);
         }
         inputs.put("trailPoints", trail.size());
 
         List<PassageDetector.Passage> passages = PassageDetector.detect(trail, sets);
         if (passages.isEmpty()) {
-            return new Result(TollEstimate.unknown(REASON_NO_PASSAGES, null, DAY_TYPE_ALL, null, null), null, inputs);
+            return new Result(TollEstimate.unknown(REASON_NO_PASSAGES, null, DAY_TYPE_ALL, null, null), null, inputs,
+                    defaultPayment);
         }
 
         Map<String, BigDecimal> subtotal = new LinkedHashMap<>();
@@ -76,18 +89,25 @@ public final class FlatPricer {
         Map<String, Set<String>> cardsUsed = new LinkedHashMap<>();
         List<TollEstimate.Line> lines = new ArrayList<>();
         List<List<Object>> compact = new ArrayList<>();
+        Set<String> byTransponder = new LinkedHashSet<>();
         for (PassageDetector.Passage p : passages) {
             GantrySet.Point point = p.point();
             String label = point.facilityId() + ":" + point.plaza();
             long offset = start != null ? (p.time().getTime() - start.getTime()) / 1000 : 0;
             compact.add(List.of(label, offset, Math.round(p.distanceM())));
-            GantrySet.Rate rate = byFacility.get(point.facilityId()).rateAt(point, p.time());
+            boolean transponder = transponders.covers(point.facilityId());
+            GantrySet.Rate rate = byFacility.get(point.facilityId()).rateAt(point, p.time(), transponder);
             if (rate == null) {
                 inputs.put("passages", compact);
                 inputs.put("noRateFor", label);
+                inputs.put("noRateTransponder", transponder);
                 GantrySet owner = byFacility.get(point.facilityId());
                 return new Result(TollEstimate.unknown(REASON_NO_RATE, owner.getCurrency(), DAY_TYPE_ALL, null,
-                        cards.get(point.facilityId())), point.facilityId(), inputs);
+                        cards.get(point.facilityId())), point.facilityId(), inputs,
+                        transponders.paymentMethod(List.of(point.facilityId())));
+            }
+            if (transponder) {
+                byTransponder.add(point.facilityId());
             }
             subtotal.merge(point.facilityId(), rate.amount(), BigDecimal::add);
             firstCard.putIfAbsent(point.facilityId(), rate.cardValidFrom());
@@ -96,6 +116,10 @@ public final class FlatPricer {
         }
         inputs.put("passages", compact);
         inputs.put("breakdown", subtotal);
+        if (!byTransponder.isEmpty()) {
+            inputs.put("transponderFacilities", new ArrayList<>(byTransponder));
+        }
+        String payment = transponders.paymentMethod(subtotal.keySet());
         if (cardsUsed.values().stream().anyMatch(used -> used.size() > 1)) {
             inputs.put("cardsUsed", cardsUsed);   // the trip crossed a reprice
         }
@@ -106,10 +130,10 @@ public final class FlatPricer {
         subtotal.keySet().forEach(f -> currencies.add(byFacility.get(f).getCurrency()));
         if (currencies.size() > 1) {
             return new Result(TollEstimate.unknown(REASON_MIXED_CURRENCY, null, DAY_TYPE_ALL, null, null),
-                    facility, inputs);
+                    facility, inputs, payment);
         }
         BigDecimal total = subtotal.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
         return new Result(TollEstimate.priced(total, byFacility.get(facility).getCurrency(), DAY_TYPE_ALL, null,
-                firstCard.get(facility), lines), facility, inputs);
+                firstCard.get(facility), lines), facility, inputs, payment);
     }
 }

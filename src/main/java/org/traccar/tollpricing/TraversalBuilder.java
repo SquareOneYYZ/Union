@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -24,9 +25,10 @@ public final class TraversalBuilder {
     public static final String REASON_NO_FACILITY = "NO_FACILITY";
     public static final String REASON_ERROR = "ERROR";
 
-    /** Fleet constants (D2/D3): light vehicles, billed by licence plate. Per-device override later. */
+    /** Fleet constant (D2): light vehicles. */
     public static final String VEHICLE_CLASS = "light";
-    public static final String PAYMENT_METHOD = "license_plate";
+    /** Fleet default (D3): billed by licence plate; a device's {@link TollTransponders} overrides it. */
+    public static final String PAYMENT_METHOD = TollTransponders.PAYMENT_LICENSE_PLATE;
 
     /** A traversal edge: the position an enter or exit event points at. */
     public record Edge(long positionId, double latitude, double longitude, Date fixTime) {
@@ -48,24 +50,34 @@ public final class TraversalBuilder {
      */
     public TollTraversal build(long deviceId, long exitEventId, long enterEventId,
                                Edge enter, Edge exit, double tollDistance, Date now) {
-        return build(deviceId, exitEventId, enterEventId, enter, exit, tollDistance, now, () -> null, null);
+        return build(deviceId, exitEventId, enterEventId, enter, exit, tollDistance, now, () -> null, null,
+                TollTransponders.NONE);
+    }
+
+    public TollTraversal build(long deviceId, long exitEventId, long enterEventId,
+                               Edge enter, Edge exit, double tollDistance, Date now,
+                               Supplier<List<PassageDetector.TrailPoint>> trail, Date trailStart) {
+        return build(deviceId, exitEventId, enterEventId, enter, exit, tollDistance, now, trail, trailStart,
+                TollTransponders.NONE);
     }
 
     /**
      * @param trail      reads the positions to test against flat facilities' toll points; only called
      *                   when the traversal is not on a distance-zoned corridor
      * @param trailStart where that trail starts (the enter, or an earlier fragment's exit), for offsets
+     * @param transponders the facilities the device pays by transponder (its {@value TollTransponders#ATTRIBUTE})
      */
     public TollTraversal build(long deviceId, long exitEventId, long enterEventId,
                                Edge enter, Edge exit, double tollDistance, Date now,
-                               Supplier<List<PassageDetector.TrailPoint>> trail, Date trailStart) {
+                               Supplier<List<PassageDetector.TrailPoint>> trail, Date trailStart,
+                               TollTransponders transponders) {
         TollTraversal row = new TollTraversal();
         row.setDeviceId(deviceId);
         row.setExitEventId(exitEventId);
         row.setEnterEventId(enterEventId);
         row.setDistance(tollDistance);
         row.setVehicleClass(VEHICLE_CLASS);
-        row.setPaymentMethod(PAYMENT_METHOD);
+        row.setPaymentMethod(transponders.paymentMethod(List.of()));
         row.setCalcVersion(TollEstimate.CALC_VERSION);
         row.setPricedAt(now);
         if (enter != null) {
@@ -82,6 +94,13 @@ public final class TraversalBuilder {
         }
 
         Map<String, Object> inputs = new LinkedHashMap<>();
+        if (!transponders.isNone()) {
+            inputs.put("transponders", transponders.toString());
+            Set<String> unknown = transponders.unknown(registry.getIds());
+            if (!unknown.isEmpty()) {
+                inputs.put("unknownTransponders", unknown);   // a typo: those ids price nothing by transponder
+            }
+        }
         if (enterEventId == 0) {
             return unpriced(row, REASON_NO_ENTER_EVENT, inputs);
         }
@@ -96,17 +115,19 @@ public final class TraversalBuilder {
             if (flat.isEmpty()) {
                 return unpriced(row, REASON_NO_FACILITY, inputs);
             }
-            return priceFlat(row, flat, trail, trailStart != null ? trailStart : enter.fixTime(), inputs);
+            return priceFlat(row, flat, trail, trailStart != null ? trailStart : enter.fixTime(), inputs, transponders);
         }
         row.setFacilityId(facility.get().id());
         row.setCurrency(facility.get().currency());
+        row.setPaymentMethod(transponders.paymentMethod(List.of(facility.get().id())));
         try {
             DistanceZonedPricer.Result result = facility.get().pricer().price(
                     enter.latitude(), enter.longitude(), enter.fixTime().toInstant(),
-                    exit.latitude(), exit.longitude());
+                    exit.latitude(), exit.longitude(), transponders.covers(facility.get().id()));
             TollEstimate e = result.estimate();
             if (result.facilityId() != null) {
-                row.setFacilityId(result.facilityId());   // wholly on the toll-free continuation (407 East)
+                // Wholly on the toll-free continuation (407 East): the payment method stays the corridor's.
+                row.setFacilityId(result.facilityId());
             }
             row.setAmount(e.getAmount());
             row.setReason(e.getReason());
@@ -127,11 +148,12 @@ public final class TraversalBuilder {
 
     private static TollTraversal priceFlat(TollTraversal row, List<GantrySet> sets,
                                            Supplier<List<PassageDetector.TrailPoint>> trail, Date start,
-                                           Map<String, Object> inputs) {
+                                           Map<String, Object> inputs, TollTransponders transponders) {
         try {
-            FlatPricer.Result result = FlatPricer.price(trail.get(), sets, start);
+            FlatPricer.Result result = FlatPricer.price(trail.get(), sets, start, transponders);
             TollEstimate e = result.estimate();
             row.setFacilityId(result.facilityId());
+            row.setPaymentMethod(result.paymentMethod());
             row.setCurrency(e.getCurrency());
             row.setAmount(e.getAmount());
             row.setReason(e.getReason());

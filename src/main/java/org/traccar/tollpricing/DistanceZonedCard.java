@@ -34,6 +34,12 @@ public final class DistanceZonedCard {
             Pattern.compile("^\\s*(\\d{1,2})(?::(\\d{2}))?\\s*([ap])\\.m\\.\\s*$");
     private static final Pattern PER_TRIP = Pattern.compile("\\$(\\d+(?:\\.\\d+)?) per trip");
 
+    /**
+     * The only fee a transponder trip may skip ({@code N/A} in the card's transponder column): the camera
+     * charge. N/A anywhere else (the trip toll charge) is a misread card and fails the load.
+     */
+    private static final String TRANSPONDER_OPTIONAL_FEE = "Camera Charge";
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static final class Rate {
         @JsonProperty("zone_code")
@@ -52,6 +58,8 @@ public final class DistanceZonedCard {
     public static final class Fee {
         @JsonProperty("name")
         private String name;
+        @JsonProperty("with_transponder")
+        private String withTransponder;
         @JsonProperty("without_transponder")
         private String withoutTransponder;
     }
@@ -128,8 +136,10 @@ public final class DistanceZonedCard {
                 }
             }
         }
-        perTripFee("Trip Toll Charge");
-        perTripFee("Camera Charge");
+        for (boolean transponder : new boolean[] {false, true}) {
+            perTripFee("Trip Toll Charge", transponder);
+            perTripFee("Camera Charge", transponder);
+        }
     }
 
     private static String key(String zone, String direction, String dayType, String band) {
@@ -189,13 +199,29 @@ public final class DistanceZonedCard {
 
     /** A per-trip fee for a plate-billed (no transponder) vehicle, read from the fee table. */
     public BigDecimal perTripFee(String namePrefix) throws IOException {
+        return perTripFee(namePrefix, false);
+    }
+
+    /**
+     * A per-trip fee from the fee table's transponder or no-transponder column. {@code null} when the
+     * transponder column says {@code N/A} for the camera charge: it does not apply to a transponder trip.
+     * Any other text that is not a per-trip amount fails, as at load - N/A for any other fee, and N/A in the
+     * no-transponder column, which the fleet's default estimate depends on.
+     */
+    public BigDecimal perTripFee(String namePrefix, boolean transponder) throws IOException {
         for (Fee fee : fees) {
             if (fee.name != null && fee.name.startsWith(namePrefix)) {
-                Matcher m = PER_TRIP.matcher(fee.withoutTransponder == null ? "" : fee.withoutTransponder);
+                String text = transponder ? fee.withTransponder : fee.withoutTransponder;
+                text = text == null ? "" : text.trim();
+                Matcher m = PER_TRIP.matcher(text);
                 if (m.find()) {
                     return new BigDecimal(m.group(1));
                 }
-                throw new IOException("fee not per trip: " + namePrefix + " = " + fee.withoutTransponder);
+                if (transponder && namePrefix.equals(TRANSPONDER_OPTIONAL_FEE) && text.equalsIgnoreCase("N/A")) {
+                    return null;
+                }
+                throw new IOException("fee not per trip: " + namePrefix
+                        + (transponder ? " (with transponder) = " : " = ") + text);
             }
         }
         throw new IOException("fee missing from card: " + namePrefix);

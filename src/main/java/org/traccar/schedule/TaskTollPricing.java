@@ -5,8 +5,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.traccar.config.Config;
 import org.traccar.config.Keys;
+import org.traccar.helper.model.AttributeUtil;
+import org.traccar.model.Device;
 import org.traccar.model.Event;
+import org.traccar.model.Group;
 import org.traccar.model.Position;
+import org.traccar.model.Server;
 import org.traccar.model.TollTraversal;
 import org.traccar.storage.Storage;
 import org.traccar.storage.StorageException;
@@ -17,12 +21,15 @@ import org.traccar.storage.query.Request;
 import org.traccar.tollpricing.FacilityRegistry;
 import org.traccar.tollpricing.GantrySet;
 import org.traccar.tollpricing.PassageDetector;
+import org.traccar.tollpricing.TollTransponders;
 import org.traccar.tollpricing.TraversalBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +48,10 @@ import java.util.concurrent.TimeUnit;
  * The watermark is the highest {@code exiteventid} in the table. With an empty table it starts at
  * the current newest event id - pricing runs from launch forward, and the backlog since 2026-08-27
  * is a separate backfill.
+ *
+ * <p>Payment method: each device is billed by plate unless its {@code tollTransponders} setting (on
+ * the device or a group above it) names the facility ({@link TollTransponders}); it is read once per
+ * device per run, so a change applies from the next run, to exits not yet priced.
  */
 public class TaskTollPricing extends SingleScheduleTask {
 
@@ -122,8 +133,15 @@ public class TaskTollPricing extends SingleScheduleTask {
                             new Condition.Equals("type", Event.TYPE_DEVICE_TOLLROUTE_EXIT)),
                     new Order("id", false, BATCH)));
             int priced = 0;
+            Map<Long, TollTransponders> transponders = new HashMap<>();
+            Map<Long, Group> groups = new HashMap<>();
             for (Event exit : exits) {
-                TollTraversal row = priceOne(exit);
+                TollTransponders t = transponders.get(exit.getDeviceId());
+                if (t == null) {
+                    t = transponders(exit.getDeviceId(), groups);
+                    transponders.put(exit.getDeviceId(), t);
+                }
+                TollTraversal row = priceOne(exit, t);
                 insert(row);
                 watermark = Math.max(watermark, exit.getId());
                 if (row.getAmount() != null) {
@@ -155,7 +173,63 @@ public class TaskTollPricing extends SingleScheduleTask {
         return true;
     }
 
-    private TollTraversal priceOne(Event exit) throws StorageException {
+    /**
+     * The device's {@code tollTransponders} setting, from the device or the nearest group above it that
+     * has one ({@link AttributeUtil#lookup}); none when unset or the device is gone. Groups are read once
+     * per run. An id naming no facility is logged here and recorded on the row.
+     */
+    private TollTransponders transponders(long deviceId, Map<Long, Group> groups) throws StorageException {
+        Device device = storage.getObject(Device.class, new Request(
+                new Columns.Include("id", "groupId", "attributes"), new Condition.Equals("id", deviceId)));
+        if (device == null) {
+            return TollTransponders.NONE;
+        }
+        String value;
+        try {
+            value = AttributeUtil.lookup(new AttributeUtil.Provider() {
+                @Override
+                public Device getDevice() {
+                    return device;
+                }
+
+                @Override
+                public Group getGroup(long groupId) {
+                    if (!groups.containsKey(groupId)) {
+                        try {
+                            groups.put(groupId, storage.getObject(Group.class, new Request(
+                                    new Columns.All(), new Condition.Equals("id", groupId))));
+                        } catch (StorageException e) {
+                            throw new IllegalStateException(e);
+                        }
+                    }
+                    return groups.get(groupId);
+                }
+
+                @Override
+                public Server getServer() {
+                    return null;   // a device key: never looked up on the server
+                }
+
+                @Override
+                public Config getConfig() {
+                    return null;
+                }
+            }, Keys.TOLL_TRANSPONDERS);
+        } catch (IllegalStateException e) {
+            if (e.getCause() instanceof StorageException storageException) {
+                throw storageException;
+            }
+            throw e;
+        }
+        TollTransponders t = TollTransponders.parse(value);
+        if (!t.unknown(registry.getIds()).isEmpty()) {
+            LOGGER.warn("Toll pricing: device {} tollTransponders '{}' names no facility: {} (known: {})",
+                    deviceId, value, t.unknown(registry.getIds()), registry.getIds());
+        }
+        return t;
+    }
+
+    private TollTraversal priceOne(Event exit, TollTransponders transponders) throws StorageException {
         Pairing pairing = findEnter(exit);
         Event enter = pairing.enter();
         TraversalBuilder.Edge enterEdge = enter != null ? edge(enter.getPositionId()) : null;
@@ -173,7 +247,7 @@ public class TaskTollPricing extends SingleScheduleTask {
         Date to = exitEdge != null ? exitEdge.fixTime() : null;
         return builder.build(exit.getDeviceId(), exit.getId(), enter != null ? enter.getId() : 0,
                 enterEdge, exitEdge, exit.getDouble("tollDistance"), new Date(),
-                () -> trail(exit.getDeviceId(), from, to), from);
+                () -> trail(exit.getDeviceId(), from, to), from, transponders);
     }
 
     /** The device's positions between two fix times, ordered, bounded; null when it cannot be read. */

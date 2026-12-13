@@ -2231,6 +2231,15 @@ public static final ConfigKey<Integer> EVENT_TOLL_ROUTE_MINIMAL_DURATION = new I
             List.of(KeyType.CONFIG),
             300);
 
+    /**
+     * Toll facilities a vehicle pays by transponder, as facility ids from toll-pricing/facilities.json
+     * separated by commas, or * for all (TollTransponders). Set on a device or on any group above it; the
+     * nearest wins, and "none" on the device opts it out of a group's setting. Unset: billed by plate.
+     */
+    public static final ConfigKey<String> TOLL_TRANSPONDERS = new StringConfigKey(
+            "tollTransponders",
+            List.of(KeyType.DEVICE));
+
 
     public static final ConfigKey<String> REDIS_HOST = new StringConfigKey(
             "redis.host", List.of(KeyType.CONFIG));

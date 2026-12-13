@@ -33,11 +33,14 @@ public final class FacilityRegistry {
     private final List<Facility> facilities;
     private final List<GantrySet> gantrySets;
     private final List<String> skipped;
+    private final Set<String> ids;
 
-    private FacilityRegistry(List<Facility> facilities, List<GantrySet> gantrySets, List<String> skipped) {
+    private FacilityRegistry(List<Facility> facilities, List<GantrySet> gantrySets, List<String> skipped,
+                             Set<String> ids) {
         this.facilities = List.copyOf(facilities);
         this.gantrySets = List.copyOf(gantrySets);
         this.skipped = List.copyOf(skipped);
+        this.ids = Set.copyOf(ids);
     }
 
     public static FacilityRegistry loadResource() throws IOException {
@@ -54,8 +57,13 @@ public final class FacilityRegistry {
         List<Facility> facilities = new ArrayList<>();
         List<GantrySet> gantrySets = new ArrayList<>();
         List<String> skipped = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
         for (JsonNode f : root.path("facilities")) {
             String id = f.path("id").asText();
+            ids.add(id);
+            if (f.path("continuation").has("facility")) {
+                ids.add(f.path("continuation").path("facility").asText());
+            }
             String model = f.path("rate_model").asText();
             if ("flat".equals(model)) {
                 List<String> cardNames = new ArrayList<>();
@@ -69,8 +77,13 @@ public final class FacilityRegistry {
                     for (String name : cardNames) {
                         cards.add(resource("cards/" + name));
                     }
+                    if (!f.path("transponder_column").isTextual() || f.path("transponder_column").asText().isEmpty()) {
+                        // Required: a device with a transponder here would otherwise get no estimate at all.
+                        throw new IOException("facility " + id + ": no transponder_column");
+                    }
                     gantrySets.add(GantrySet.load(id, cards, gantries,
-                            f.path("payment_column").asText(), f.path("vehicle_column").asText(),
+                            f.path("payment_column").asText(), f.path("transponder_column").asText(),
+                            f.path("vehicle_column").asText(),
                             !"exclude".equals(f.path("ramp_rule").asText()),
                             ZoneId.of(f.path("timezone").asText())));
                 } finally {
@@ -138,7 +151,7 @@ public final class FacilityRegistry {
             facilities.add(new Facility(id, cards.get(0).getCurrency(), pricer, corridor));
         }
         GantrySet.linkShared(gantrySets);
-        return new FacilityRegistry(facilities, gantrySets, skipped);
+        return new FacilityRegistry(facilities, gantrySets, skipped, ids);
     }
 
     private static InputStream resource(String path) throws IOException {
@@ -193,6 +206,11 @@ public final class FacilityRegistry {
 
     public List<Facility> getFacilities() {
         return facilities;
+    }
+
+    /** Every facility id in the registry, continuations included: what a transponder setting may name. */
+    public Set<String> getIds() {
+        return ids;
     }
 
     /** Registry entries with a rate model this build cannot price yet. */

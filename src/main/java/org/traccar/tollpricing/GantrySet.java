@@ -74,8 +74,13 @@ public final class GantrySet {
         }
     }
 
-    /** One plaza's rate from one card: the card it came from and its local-time bands. */
-    public record Cell(String cardValidFrom, NavigableMap<LocalTime, BigDecimal> bands) {
+    /**
+     * One plaza's rate from one card: the card it came from, and its local-time bands for a vehicle billed
+     * by plate and for one paying by the operator's transponder ({@code null} when no transponder column
+     * was loaded: a transponder passage is then unpriced, never charged the plate rate).
+     */
+    public record Cell(String cardValidFrom, NavigableMap<LocalTime, BigDecimal> bands,
+                       NavigableMap<LocalTime, BigDecimal> transponderBands) {
     }
 
     /** A plaza's charge on a given day and the card it came from. */
@@ -122,6 +127,18 @@ public final class GantrySet {
     public static GantrySet load(String facilityId, List<InputStream> cardStreams, InputStream gantries,
                                  String paymentColumn, String vehicleColumn, boolean includeRamps, ZoneId zone)
             throws IOException {
+        return load(facilityId, cardStreams, gantries, paymentColumn, null, vehicleColumn, includeRamps, zone);
+    }
+
+    /**
+     * @param transponderColumn card column for a vehicle paying by the operator's transponder, e.g.
+     *                          {@code "electronic"}; every plaza on every card must have it. {@code null}
+     *                          loads none, and a transponder passage is then unpriced.
+     */
+    public static GantrySet load(String facilityId, List<InputStream> cardStreams, InputStream gantries,
+                                 String paymentColumn, String transponderColumn, String vehicleColumn,
+                                 boolean includeRamps, ZoneId zone)
+            throws IOException {
         ObjectMapper mapper = new ObjectMapper();
         JsonNode g = mapper.readTree(gantries);
         Set<String> gantryKeys = new TreeSet<>();
@@ -156,11 +173,14 @@ public final class GantrySet {
                 String where = facilityId + ": card " + from + " " + paymentColumn + "/" + vehicleColumn
                         + " for " + key;
                 NavigableMap<LocalTime, BigDecimal> bands = bands(p.path(paymentColumn).path(vehicleColumn), where);
+                NavigableMap<LocalTime, BigDecimal> transponderBands = transponderColumn == null ? null
+                        : bands(p.path(transponderColumn).path(vehicleColumn), facilityId + ": card " + from + " "
+                                + transponderColumn + "/" + vehicleColumn + " for " + key);
                 if (!cardKeys.add(key)) {
                     throw new IOException(facilityId + ": card " + from + " lists " + key + " twice");
                 }
                 rates.computeIfAbsent(key, k -> new TreeMap<>()).put(
-                        rowStart(p, date, validFrom, where), new Cell(from, bands));
+                        rowStart(p, date, validFrom, where), new Cell(from, bands, transponderBands));
             }
             if (!cardKeys.equals(gantryKeys)) {
                 Set<String> diff = new TreeSet<>(cardKeys);
@@ -438,12 +458,21 @@ public final class GantrySet {
      * {@code effective} date, the row's rate starts then ({@link #rowStart}).
      */
     public Rate rateAt(Point point, Date time) {
+        return rateAt(point, time, false);
+    }
+
+    /** As {@link #rateAt(Point, Date)}, at the transponder rate when {@code transponder}; null when unknown. */
+    public Rate rateAt(Point point, Date time, boolean transponder) {
         ZonedDateTime local = time.toInstant().atZone(zone);
         Map.Entry<LocalDate, Cell> e = point.rates().floorEntry(local.toLocalDate());
         if (e == null) {
             return null;
         }
-        NavigableMap<LocalTime, BigDecimal> bands = e.getValue().bands();
+        NavigableMap<LocalTime, BigDecimal> bands =
+                transponder ? e.getValue().transponderBands() : e.getValue().bands();
+        if (bands == null) {
+            return null;
+        }
         Map.Entry<LocalTime, BigDecimal> band = bands.floorEntry(local.toLocalTime());
         if (band == null) {
             band = bands.lastEntry();   // before the first band: the last one wraps past midnight
