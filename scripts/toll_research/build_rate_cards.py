@@ -397,10 +397,53 @@ NWP_URL = "https://nwpky.com/driver-information/"
 NWP_PROCESSING_FEE = 1.35   # per transaction, every non-ExpressToll trip (effective 2026-02-02)
 
 
+class _TextParser(HTMLParser):
+    """Text between tags, a newline at every tag, comment and declaration; script and style
+    bodies dropped. An HTML parser, not a regex, so end tags such as </script > are honoured."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.out, self.skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        self.out.append("\n")
+        if tag in ("script", "style"):
+            self.skip += 1
+
+    def handle_startendtag(self, tag, attrs):
+        self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.skip:
+            self.skip -= 1
+        self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+    def handle_entityref(self, name):
+        if not self.skip:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name):
+        if not self.skip:
+            self.out.append(f"&#{name};")
+
+    def handle_comment(self, data):
+        self.out.append("\n")
+
+    def handle_decl(self, decl):
+        self.out.append("\n")
+
+
 def page_text(page):
-    """Visible text of an HTML page, one '|' per element boundary."""
-    page = re.sub(r"<script.*?</script>|<style.*?</style>", "", page, flags=re.S | re.I)
-    return html.unescape(re.sub(r"\s*\n\s*", "|", re.sub(r"<[^>]+>", "\n", page)))
+    """Visible text of an HTML page, one '|' per element boundary. Checked 2026-11-27 to give
+    the same text as the earlier regex version on the live E-470 and NWP pages."""
+    p = _TextParser()
+    p.feed(page)
+    p.close()
+    return html.unescape(re.sub(r"\s*\n\s*", "|", "".join(p.out)))
 
 
 def money(cell):
