@@ -1078,6 +1078,7 @@ POSITIONS_COLUMNS = [
     "id", "deviceid", "servertime", "devicetime", "fixtime",
     "valid", "latitude", "longitude", "altitude", "speed",
     "course", "address", "accuracy", "network", "attributes",
+    "protocol", "geofenceids",
 ]
 
 EVENTS_COLUMNS = [
